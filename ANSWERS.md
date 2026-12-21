@@ -29,11 +29,26 @@ framework ที่ใช้ที่ถนัด Next.js
   ▼ ทำใน transaction เดียว ถ้า stock ไม่พอ = 409, ไม่พบสินค้า = 404, ข้อมูลไม่ถูกต้อง = 400
   ▼ ui แสดงซื้อสินค้าสำเร็จและรีเฟสจำนวนออเดอร์สินค้า
 
-  1.3 monolith จะเป็นระบบ service ที่รวมอยู่ด้วยกัน ถ้าเกิดปัญหาส่วนใดส่วนหนึ่ง ทั้งโปรเจคก็อาจ มีปัญหาพร้อมกันได้ แต่ microservice จะแบ่ง service ตามของใครของมัน และการ deploy ก็แยกตามservice ของแต่ละ service ถ้าเป็นระบบ เล็ก ให้เลือกเป็น monolith เพราะต้องการให้ service หลักที่ต้องการนำไปใช้งานได้ก่อน และสามารถ deploy ได้เลย
+  1.3 เปรียบเทียบ monolith กับ microservice
+
+- Monolith: รวม UI, API และ logic ไว้ในโปรเจคเดียว deploy เป็นก้อนเดียว
+  - ข้อดี: พัฒนาและ debug ง่าย ไม่ต้องเรียกข้ามเครือข่าย ทำ transaction ข้ามตาราง (order กับ stock) ได้ตรงๆ ใน DB เดียว deploy และดูแลง่าย ต้นทุนต่ำ
+  - ข้อเสีย: ระบบโตมากๆ โค้ดอาจพันกัน ปัญหาในส่วนหนึ่งอาจกระทบทั้งระบบ และ scale แยกส่วนไม่ได้
+- Microservice: แยกเป็นหลาย service เช่น product, order, inventory แต่ละตัว deploy แยกกัน
+  - ข้อดี: แยกทีมและ deploy อิสระ scale เฉพาะส่วนที่ใช้หนักได้ ปัญหาถูกจำกัดวง
+  - ข้อเสีย: ซับซ้อนกว่ามาก ต้องจัดการการสื่อสารระหว่าง service, timeout/retry, ข้อมูลที่สอดคล้องกันข้าม service (ไม่มี transaction เดียวกัน) และต้องมี monitoring/deployment หลายชุด
+- เลือก monolith: ระบบนี้เล็ก มี 2 endpoint และต้องตัด stock กับบันทึก order ให้สำเร็จพร้อมกัน ซึ่งทำใน transaction เดียวของ DB เดียวได้ง่ายและปลอดภัยที่สุด ความซับซ้อนของ microservice ไม่คุ้ม ถ้าอนาคตโตขึ้นหรือต้องต่อ inventory ภายนอก ค่อยแยกส่วนนั้นออกมาได้ โดยแยก logic เป็นชั้น (handler, service, repository) ไว้ก่อนซึ่งทำให้แยกภายหลังได้ง่าย
 
 ## 3. Backend Development & API
 
-ป้องกัน duplicate request ฝั่ง server
+การรับประกันความถูกต้องของ stock และ order (ที่ implement จริง)
+
+- ใช้ db.transaction ของ better-sqlite3 ครอบขั้นตอน ตรวจสินค้า, ตัด stock และบันทึก order ถ้าขั้นใดล้มเหลวจะ rollback ทั้งหมด
+- ตัด stock ด้วย UPDATE products SET stock = stock - ? WHERE id = ? AND stock >= ? ซึ่งเป็น atomic operation ถ้าไม่มีแถวถูกแก้ (stock ไม่พอ) ตอบ 409 จึงไม่ติดลบแม้มีคำขอพร้อมกัน และมี CHECK (stock >= 0)`ที่ฐานข้อมูลเป็นชั้นสำรอง
+- ราคาอ่านจากตาราง products ฝั่ง server เท่านั้น ไม่รับราคาจาก request
+- logic อยู่ใน lib/orderService.ts ส่วน route handler app/api/orders/route.ts แปลง error เป็น HTTP status (400, 404, 409, 500)
+
+ป้องกัน duplicate request ฝั่ง server (แนวทาง ยังไม่ได้ implement)
 - Client ส่ง Idempotency-Key (UUID) มากับ request และใช้คีย์เดิมเมื่อส่งซ้ำ
 - Server เก็บคีย์ไว้ในตารางที่ห้ามซ้ำ (unique) พร้อมผลลัพธ์ของ order แรก
 - ถ้าคีย์ซ้ำ ให้ตอบผลเดิมกลับไป ไม่สร้าง order ใหม่และไม่ตัด stock ซ้ำ
@@ -46,7 +61,8 @@ framework ที่ใช้ที่ถนัด Next.js
   WHERE o.status = 'COMPLETED'
   GROUP BY p.id, p.name
   ORDER BY total_sales DESC
-- PK คือ ส่วนที่ระบุรายการของแต่ละ row / FK คือ ส่วนเป็นอ้างอิงไปยัง table ที่เป็น relation /index สร้างที่ orderproduct_id เพราะรายงานต้อง join และจัดกลุ่มตามสินค้า จึงหาข้อมูลได้เร็วขึ้น
+- PK คือ ส่วนที่ระบุรายการของแต่ละ row / FK คือ ส่วนเป็นอ้างอิงไปยัง table ที่เป็น relation 
+- index ที่เสนอ: `CREATE INDEX idx_orders_status_product ON orders (status, product_id)` (อยู่ใน sql/schema.sql) เพราะรายงานกรอง `status = 'COMPLETED'` แล้ว join และจัดกลุ่มตาม `product_id` index นี้ให้ DB หาแถว COMPLETED และจัดกลุ่มตามสินค้าได้โดยไม่ต้องอ่านทั้งตาราง ช่วยให้รายงานเร็วขึ้นเมื่อ orders มีข้อมูลมาก
 - ต้อง rollback กลับทั้งหมดทั้ง stock และ order จะไม่มี เพราะข้อมูลจะไม่ตรงกัน ยกตัวอย่างซื้อสินค้าไม่ได้ทั้งๆ ที่มีสืนค้าเหลืออยู่ จริง
 
 ## 5. Code Review & Software Engineering
@@ -152,7 +168,14 @@ Cache รายการสินค้า
   - boundary P001 qty 10 status 201, stock = 0; สั่งเพิ่มอีก 1 → 409
 
 - Unit test อัตโนมัติ
-  - สร้าง unit test มาหนึ่งพร้อม เงื่อนไขที่จะทดสอบ และรัน npm test
+  - ไฟล์: `lib/orderService.test.ts` ใช้ vitest รันด้วย `npm test` ใช้ SQLite แบบ in-memory (`:memory:`) ที่สร้างจาก `sql/schema.sql` และ `sql/seed.sql` จึงไม่แตะ `data.db`
+  - เงื่อนไขที่ทดสอบ:
+    - สำเร็จ: P001 จำนวน 3 ได้ totalAmount 3600, stock เหลือ 7, มี order 1 แถว
+    - จำนวนไม่ถูกต้อง: 0, -1, 1.5, "2" ได้ 400 และ stock/orders ไม่เปลี่ยน
+    - stock ไม่พอ: P001 จำนวน 11 ได้ 409 และ stock/orders ไม่เปลี่ยน
+    - boundary: P001 จำนวน 10 สำเร็จ stock เป็น 0 แล้วสั่งเพิ่มอีก 1 ได้ 409
+    - ไม่พบสินค้า: productId ที่ไม่มีอยู่ ได้ 404
+  - ผลที่ได้: ผ่านทุกกรณีเมื่อรัน `npm test`
 
 - Integration test
   - ยิง POST /api/orders {productId: "P001", quantity: 3} เข้า API จริง ต่อ database จริง

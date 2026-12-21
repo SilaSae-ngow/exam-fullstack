@@ -15,30 +15,49 @@ export function ProductList() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
-    try {
-      const res = await fetch("/api/products", { cache: "no-store" });
-      
-      if (!res.ok) throw new Error("โหลดรายการสินค้าไม่สำเร็จ");
-      setProducts(await res.json());
-      setError(null);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "เกิดข้อผิดพลาด");
-    } finally {
-      setLoading(false);
-    }
+  const [reloadKey, setReloadKey] = useState(0);
+
+  // ใช้เรียกโหลดสินค้าใหม่ (หลังสั่งซื้อสำเร็จ หรือกดลองใหม่)
+  const reload = useCallback(async () => {
+    setReloadKey((k) => k + 1);
+  }, []);
+
+  const retry = useCallback(() => {
+    setLoading(true);
+    setError(null);
+    setReloadKey((k) => k + 1);
   }, []);
 
   useEffect(() => {
-    load();
-  }, [load]);
+    let cancelled = false;
+
+    (async () => {
+      try {
+        const res = await fetch("/api/products", { cache: "no-store" });
+        if (!res.ok) throw new Error("โหลดรายการสินค้าไม่สำเร็จ");
+        const data: Product[] = await res.json();
+        if (cancelled) return;
+        setProducts(data);
+        setError(null);
+      } catch (e) {
+        if (cancelled) return;
+        setError(e instanceof Error ? e.message : "เกิดข้อผิดพลาด");
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [reloadKey]);
 
   if (loading) return <p className="p-4 text-white">กำลังโหลดสินค้า...</p>;
   if (error)
     return (
       <div className="p-4 text-red-400">
         <p>{error}</p>
-        <button className="mt-2 underline" onClick={load}>
+        <button className="mt-2 underline" onClick={retry}>
           ลองใหม่
         </button>
       </div>
@@ -67,7 +86,7 @@ export function ProductList() {
         ))}
       </ul>
 
-      <OrderForm products={products} onOrdered={load} />
+      <OrderForm products={products} onOrdered={reload} />
     </div>
   );
 }
